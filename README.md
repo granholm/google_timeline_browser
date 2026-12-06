@@ -68,7 +68,7 @@ Edit `app/.env.local`:
 CARTO_API_KEY=your_carto_api_key_here
 ```
 
-> **Note:** `CARTO_API_KEY` has no `VITE_` prefix and is only read server-side by the Vite dev/preview proxy (`/api/tiles/...`), so it is never bundled into client-side JavaScript. If you skip this step, simply toggle off **Street & Lake Map on Zoom** in the sidebar to use the 100% offline stylized globe.
+> **Note:** `CARTO_API_KEY` has no `VITE_` prefix and is only read server-side by the Vite dev/preview proxy (`/api/vtiles/...`), so it is never bundled into client-side JavaScript. Vector tiles are fetched at even zoom steps (`6, 8, 10, 12, 14`) with debouncing and browser `Cache API` persistence to minimize API requests. If you skip this step, simply toggle off **Street & Lake Map on Zoom** in the sidebar to use the 100% offline stylized globe.
 
 ### 4. Install dependencies & run the app
 

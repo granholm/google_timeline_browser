@@ -452,6 +452,28 @@ export const ControlSidebar: React.FC<ControlSidebarProps> = ({
             </div>
           </div>
 
+          {settings.showDetailMap && (
+            <div className="slider-wrap">
+              <div className="slider-label-row">
+                <span>Map Layer Opacity</span>
+                <span className="speed-readout">
+                  {Math.round(settings.detailMapOpacity * 100)}%
+                </span>
+              </div>
+              <input
+                type="range"
+                className="sleek-slider"
+                min={0.05}
+                max={1}
+                step={0.05}
+                value={settings.detailMapOpacity}
+                onChange={(e) =>
+                  onUpdateSettings({ detailMapOpacity: parseFloat(e.target.value) })
+                }
+              />
+            </div>
+          )}
+
           <div
             className="toggle-row"
             onClick={() => onUpdateSettings({ followCamera: !settings.followCamera })}

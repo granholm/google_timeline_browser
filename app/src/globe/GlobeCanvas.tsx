@@ -21,6 +21,7 @@ export interface GlobeSettings {
   heatmapIntensity: number; // 0..1
   showFlights: boolean;
   showDetailMap: boolean;
+  detailMapOpacity: number; // 0..1
   followCamera: boolean;
 }
 
@@ -229,17 +230,19 @@ export const GlobeCanvas: React.FC<GlobeCanvasProps> = ({
         lineOpacity = 0.96 - densityFactor * 0.34;
       }
 
-      // Smoothly transition to high-res dark street/lake map tiles on deep zoom
-      const tileOpacity = mapTileOverlay.update(camera.position, s.showDetailMap, camera.fov);
+      // Smoothly transition to high-res dark street/lake vector map tiles on deep zoom
+      const tileOpacity = mapTileOverlay.update(
+        camera.position,
+        s.showDetailMap,
+        s.detailMapOpacity,
+        camera.fov
+      );
       earth.setDetailFade(tileOpacity);
 
-      // Gently soften lines & heatmap (~18%) when street map is active so roads & labels stay legible
-      const streetSoften = 1 - tileOpacity * 0.18;
-
-      // Update WebGL layers
-      pathLayer.update(s.rangeStartTs, curTs, s.trailWindowSec, s.colorMode, lineOpacity * streetSoften);
+      // Update WebGL layers (keep full brightness so timeline always pops over the street map)
+      pathLayer.update(s.rangeStartTs, curTs, s.trailWindowSec, s.colorMode, lineOpacity);
       flightLayer.update(s.rangeStartTs, curTs, s.showFlights);
-      heatmapLayer.syncRange(startIdx, curIdx, heatOpacity * streetSoften, s.heatmapIntensity);
+      heatmapLayer.syncRange(startIdx, curIdx, heatOpacity, s.heatmapIntensity);
 
       // Position glowing beacon (interpolating smoothly along active ground segment)
       if (curIdx >= 0 && curIdx < dataset.count) {

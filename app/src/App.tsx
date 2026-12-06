@@ -32,6 +32,7 @@ export const App: React.FC = () => {
     heatmapIntensity: 0.65,
     showFlights: true,
     showDetailMap: true,
+    detailMapOpacity: 0.55,
     followCamera: false,
   });
 
