@@ -1,19 +1,27 @@
 """
-Sanitize Google Maps Timeline.json and pack into compact binary + metadata
-for the 3D Globe Timeline Browser.
+Sanitize Google Maps Timeline.json, enrich with semantic visit types and offline
+city/country reverse geocoding (GeoNames cities5000), and pack into compact
+binary + metadata for the 3D Globe Timeline Browser.
 """
 
 import bisect
+import io
 import json
 import math
 import os
 import struct
-from collections import Counter
+import urllib.request
+import zipfile
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
 
-INPUT_PATH = os.path.join(os.path.dirname(__file__), "..", "Timeline.json")
-OUT_DIR = os.path.join(os.path.dirname(__file__), "..", "app", "public", "data")
-REPORT_PATH = os.path.join(os.path.dirname(__file__), "..", "sanitization_report.json")
+ROOT_DIR = os.path.join(os.path.dirname(__file__), "..")
+INPUT_PATH = os.path.join(ROOT_DIR, "Timeline.json")
+OUT_DIR = os.path.join(ROOT_DIR, "app", "public", "data")
+REPORT_PATH = os.path.join(ROOT_DIR, "sanitization_report.json")
+CACHE_DIR = os.path.join(os.path.dirname(__file__), ".cache")
+CITIES_TXT_PATH = os.path.join(CACHE_DIR, "cities5000.txt")
+GEONAMES_URL = "https://download.geonames.org/export/dump/cities5000.zip"
 
 # Mode enum (uint8)
 MODE_UNKNOWN = 0
@@ -24,6 +32,9 @@ MODE_TRANSIT = 4
 MODE_FERRY = 5
 MODE_FLYING = 6
 MODE_VISIT = 7
+MODE_HOME = 8
+MODE_WORK = 9
+MODE_SAVED_PLACE = 10
 
 MODE_NAMES = {
     MODE_UNKNOWN: "unknown",
@@ -34,6 +45,9 @@ MODE_NAMES = {
     MODE_FERRY: "ferry",
     MODE_FLYING: "flying",
     MODE_VISIT: "visit",
+    MODE_HOME: "home",
+    MODE_WORK: "work",
+    MODE_SAVED_PLACE: "saved_place",
 }
 
 ACTIVITY_TO_MODE = {
@@ -53,6 +67,15 @@ ACTIVITY_TO_MODE = {
     "sailing": MODE_FERRY,
     "boating": MODE_FERRY,
     "flying": MODE_FLYING,
+}
+
+SEMANTIC_VISIT_TO_MODE = {
+    "home": MODE_HOME,
+    "inferred home": MODE_HOME,
+    "work": MODE_WORK,
+    "inferred work": MODE_WORK,
+    "aliased location": MODE_SAVED_PLACE,
+    "searched address": MODE_SAVED_PLACE,
 }
 
 
@@ -90,12 +113,109 @@ def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
 
 def lookup_interval(starts: list[float], intervals: list[tuple[float, float, int]], ts: float) -> int | None:
     idx = bisect.bisect_right(starts, ts) - 1
-    # Check a small window back in case intervals overlap
     for j in range(idx, max(-1, idx - 5), -1):
         st, et, val = intervals[j]
         if st <= ts <= et:
             return val
     return None
+
+
+class OfflineCityGeocoder:
+    """Zero-dependency offline nearest-city reverse geocoder backed by GeoNames cities5000."""
+
+    def __init__(self) -> None:
+        self.grid: dict[tuple[int, int], list[tuple[float, float, str]]] = defaultdict(list)
+        self.memo: dict[tuple[int, int], str] = {}
+        self.ready = False
+        self._load()
+
+    def _ensure_file(self) -> bool:
+        if os.path.isfile(CITIES_TXT_PATH):
+            return True
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        print("Downloading GeoNames cities5000.zip for offline reverse geocoding...")
+        try:
+            req = urllib.request.Request(
+                GEONAMES_URL, headers={"User-Agent": "timeline-globe-browser/1.0"}
+            )
+            with urllib.request.urlopen(req, timeout=25) as resp:
+                raw = resp.read()
+            with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+                with zf.open("cities5000.txt") as src, open(CITIES_TXT_PATH, "wb") as dst:
+                    dst.write(src.read())
+            print(f"Cached offline city index at {CITIES_TXT_PATH}")
+            return True
+        except Exception as exc:
+            print(f"Warning: could not fetch GeoNames cities5000 ({exc}); continuing without city names.")
+            return False
+
+    def _load(self) -> None:
+        if not self._ensure_file():
+            return
+        count = 0
+        with open(CITIES_TXT_PATH, "r", encoding="utf-8") as f:
+            for line in f:
+                cols = line.split("\t")
+                if len(cols) < 9:
+                    continue
+                try:
+                    lat = float(cols[4])
+                    lon = float(cols[5])
+                except ValueError:
+                    continue
+                name = cols[1].strip()
+                cc = cols[8].strip()
+                if not name:
+                    continue
+                label = f"{name}, {cc}" if cc else name
+                cell = (int(math.floor(lat)), int(math.floor(lon)))
+                self.grid[cell].append((lat, lon, label))
+                count += 1
+        self.ready = count > 0
+        print(f"Loaded {count:,} cities into offline geocoder grid.")
+
+    def lookup(self, lat: float, lon: float, max_km: float = 65.0) -> str:
+        if not self.ready:
+            return ""
+        # Quantize to ~0.015 deg (~1.6 km) for ultra-fast memoized lookups
+        key = (int(round(lat * 65.0)), int(round(lon * 65.0)))
+        cached = self.memo.get(key)
+        if cached is not None:
+            return cached
+
+        clat = int(math.floor(lat))
+        clon = int(math.floor(lon))
+        cos_lat = max(0.1, math.cos(math.radians(lat)))
+
+        best_label = ""
+        best_d2 = float("inf")
+
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                lon_cell = clon + dx
+                if lon_cell < -180:
+                    lon_cell += 360
+                elif lon_cell >= 180:
+                    lon_cell -= 360
+                bucket = self.grid.get((clat + dy, lon_cell))
+                if not bucket:
+                    continue
+                for c_lat, c_lon, label in bucket:
+                    dlat = c_lat - lat
+                    dlon = (c_lon - lon) * cos_lat
+                    d2 = dlat * dlat + dlon * dlon
+                    if d2 < best_d2:
+                        best_d2 = d2
+                        best_label = label
+
+        # Convert angular degrees to km (~111.32 km/deg)
+        if best_label and math.sqrt(best_d2) * 111.32 <= max_km:
+            result = best_label
+        else:
+            result = ""
+
+        self.memo[key] = result
+        return result
 
 
 def main() -> None:
@@ -105,6 +225,8 @@ def main() -> None:
         data = json.load(f)
 
     print(f"Loaded {len(data):,} top-level records.")
+
+    geocoder = OfflineCityGeocoder()
 
     path_pts: list[tuple[float, float, float]] = []  # (ts, lat, lon)
     fallback_pts: list[tuple[float, float, float, int]] = []  # (ts, lat, lon, mode)
@@ -157,6 +279,8 @@ def main() -> None:
                             "endLat": round(g2[0], 5),
                             "endLon": round(g2[1], 5),
                             "distanceKm": round(dist, 1),
+                            "startPlace": geocoder.lookup(g1[0], g1[1], max_km=80.0),
+                            "endPlace": geocoder.lookup(g2[0], g2[1], max_km=80.0),
                         }
                     )
                     stats["flights_kept"] += 1
@@ -171,11 +295,14 @@ def main() -> None:
         elif "visit" in item:
             stats["raw_visits"] += 1
             vis = item["visit"]
-            g = parse_geo(vis.get("topCandidate", {}).get("placeLocation"))
+            tc = vis.get("topCandidate", {})
+            g = parse_geo(tc.get("placeLocation"))
             if g:
-                visit_intervals.append((st, et, MODE_VISIT))
-                fallback_pts.append((st, g[0], g[1], MODE_VISIT))
-                fallback_pts.append((et, g[0], g[1], MODE_VISIT))
+                sem = (tc.get("semanticType") or "").strip().lower()
+                vis_mode = SEMANTIC_VISIT_TO_MODE.get(sem, MODE_VISIT)
+                visit_intervals.append((st, et, vis_mode))
+                fallback_pts.append((st, g[0], g[1], vis_mode))
+                fallback_pts.append((et, g[0], g[1], vis_mode))
 
     # Sort intervals for fast binary search
     activity_intervals.sort(key=lambda x: x[0])
@@ -241,7 +368,6 @@ def main() -> None:
                 stats["dropped_duplicate"] += 1
                 continue
             if dt == 0.0 and d >= 0.015:
-                # Conflicting simultaneous timestamp; keep first
                 stats["dropped_same_ts_conflict"] += 1
                 continue
         deduped.append(pt)
@@ -249,9 +375,8 @@ def main() -> None:
     print(f"After dedup & flight-window removal: {len(deduped):,}")
 
     # Step 2: Iterative A->B->A spike filter (burst lengths 1..3)
-    # Catches GPS/cell-tower glitches that jump far away and jump right back
     cleaned = deduped
-    for pass_num in range(3):
+    for _ in range(3):
         n = len(cleaned)
         drop = [False] * n
         removed_this_pass = 0
@@ -268,7 +393,6 @@ def main() -> None:
 
             is_suspicious_jump = (d_in > 1.5 and dt_in <= 120.0) or (d_in > 3.0 and spd_in > 250.0)
             if is_suspicious_jump:
-                # Check if we return near prev_pt within 1..3 points
                 matched_k = 0
                 for k in (1, 2, 3):
                     if i + k >= n:
@@ -297,7 +421,6 @@ def main() -> None:
     print(f"After A->B->A spike filter: {len(cleaned):,} (removed {stats['dropped_aba_spikes']:,})")
 
     # Step 3: Forward velocity/teleport filter with lookahead + segment break assignment
-    # Each output item: (ts, lat, lon, mode, is_segment_start)
     final_pts: list[tuple[float, float, float, int, int]] = []
     n = len(cleaned)
     for i in range(n):
@@ -311,16 +434,13 @@ def main() -> None:
         dist = haversine_km(p_lat, p_lon, lat, lon)
         spd_kmh = (dist / (dt / 3600.0)) if dt > 0 else 999999.0
 
-        # Check if a flight happened between p_ts and ts
         crossed_flight = False
         f_idx = bisect.bisect_left(flight_starts, p_ts)
         if f_idx < len(flight_windows) and flight_windows[f_idx][0] <= ts:
             crossed_flight = True
 
-        # Detect impossible teleport
         is_teleport = (dist > 2.0 and dt <= 60.0) or (dist > 5.0 and spd_kmh > 320.0)
         if is_teleport and not crossed_flight:
-            # Look ahead to see if subsequent points stay near the new location
             stays_new = False
             if i + 1 < n:
                 nxt = cleaned[i + 1]
@@ -333,12 +453,10 @@ def main() -> None:
                 stats["dropped_teleport_outliers"] += 1
                 continue
             else:
-                # Genuine relocation with missing intermediate GPS -> split segment
                 stats["segment_splits_teleport_gap"] += 1
                 final_pts.append((ts, lat, lon, mode, 1))
                 continue
 
-        # Normal segment break rules so we never draw long straight lines across gaps
         seg_start = 0
         if crossed_flight:
             seg_start = 1
@@ -356,6 +474,25 @@ def main() -> None:
         final_pts.append((ts, lat, lon, mode, seg_start))
 
     print(f"Final sanitized points: {len(final_pts):,}")
+
+    # Reverse-geocode each point into a compact places string table (uint16 index)
+    places: list[str] = [""]
+    place_to_idx: dict[str, int] = {"": 0}
+    point_place_indices: list[int] = []
+
+    for _, lat, lon, _, _ in final_pts:
+        label = geocoder.lookup(lat, lon)
+        p_idx = place_to_idx.get(label)
+        if p_idx is None:
+            if len(places) < 65535:
+                p_idx = len(places)
+                places.append(label)
+                place_to_idx[label] = p_idx
+            else:
+                p_idx = 0
+        point_place_indices.append(p_idx)
+
+    print(f"Resolved {len(places) - 1:,} unique cities/places offline.")
 
     # Compute summary stats, total distance, and monthly histogram
     base_ts = int(math.floor(final_pts[0][0]))
@@ -379,20 +516,18 @@ def main() -> None:
 
     total_flight_km = sum(fl["distanceKm"] for fl in flights)
 
-    # Write compact binary file: 16 bytes per point (<IffBBH)
+    # Write compact binary file: 16 bytes per point (<IffBBH: tsOff, lat, lon, mode, segStart, placeIdx)
     bin_path = os.path.join(OUT_DIR, "timeline.bin")
     with open(bin_path, "wb") as bf:
-        for ts, lat, lon, mode, seg_start in final_pts:
+        for (ts, lat, lon, mode, seg_start), p_idx in zip(final_pts, point_place_indices):
             ts_off = max(0, int(round(ts - base_ts)))
-            bf.write(struct.pack("<IffBBH", ts_off, lat, lon, mode, seg_start, 0))
+            bf.write(struct.pack("<IffBBH", ts_off, lat, lon, mode, seg_start, p_idx))
 
     bin_size = os.path.getsize(bin_path)
-
-    # Sort monthly counts chronologically
     monthly_list = [{"month": k, "count": monthly_counts[k]} for k in sorted(monthly_counts.keys())]
 
     meta = {
-        "version": 1,
+        "version": 2,
         "baseTimestamp": base_ts,
         "minTimestamp": min_ts,
         "maxTimestamp": max_ts,
@@ -404,6 +539,7 @@ def main() -> None:
         "modeNames": [MODE_NAMES[i] for i in range(len(MODE_NAMES))],
         "modeCounts": dict(mode_counts),
         "monthlyCounts": monthly_list,
+        "places": places,
         "flights": flights,
         "sanitization": {
             "rawPathPoints": stats["raw_path_points"],
@@ -436,6 +572,7 @@ def main() -> None:
         },
         "finalPointCount": len(final_pts),
         "segmentCount": segment_count,
+        "uniqueCities": len(places) - 1,
         "totalGroundKm": round(total_ground_km, 1),
         "totalFlightKm": round(total_flight_km, 1),
         "flightCount": len(flights),

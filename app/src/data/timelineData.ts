@@ -8,6 +8,8 @@ export interface FlightRecord {
   endLat: number;
   endLon: number;
   distanceKm: number;
+  startPlace?: string;
+  endPlace?: string;
 }
 
 export interface MonthlyCount {
@@ -28,6 +30,7 @@ export interface TimelineMeta {
   modeNames: string[];
   modeCounts: Record<string, number>;
   monthlyCounts: MonthlyCount[];
+  places?: string[];
   flights: FlightRecord[];
   sanitization: {
     rawPathPoints: number;
@@ -48,6 +51,7 @@ export interface TimelineDataset {
   lons: Float32Array;
   modes: Uint8Array;
   segStarts: Uint8Array;
+  placeIndices: Uint16Array;
   cumulativeKm: Float32Array;
 }
 
@@ -60,6 +64,9 @@ export const MODE_COLORS: Record<number, [number, number, number]> = {
   5: [0.15, 0.88, 0.92],  // ferry: aqua
   6: [1.0, 0.62, 0.22],   // flying: amber
   7: [0.45, 0.62, 0.95],  // visit: soft blue
+  8: [0.38, 0.75, 1.0],   // home: sky blue
+  9: [0.60, 0.55, 1.0],   // work: indigo
+  10: [0.28, 0.88, 0.82], // saved place: teal
 };
 
 export const MODE_LABELS: Record<number, string> = {
@@ -70,7 +77,10 @@ export const MODE_LABELS: Record<number, string> = {
   4: 'Public Transit',
   5: 'Ferry',
   6: 'Flying',
-  7: 'Stationary Visit',
+  7: 'Visit',
+  8: 'Home',
+  9: 'Work',
+  10: 'Saved Place',
 };
 
 export async function loadTimelineDataset(): Promise<TimelineDataset> {
@@ -93,6 +103,7 @@ export async function loadTimelineDataset(): Promise<TimelineDataset> {
   const lons = new Float32Array(count);
   const modes = new Uint8Array(count);
   const segStarts = new Uint8Array(count);
+  const placeIndices = new Uint16Array(count);
   const cumulativeKm = new Float32Array(count);
 
   const baseTs = meta.baseTimestamp;
@@ -105,12 +116,14 @@ export async function loadTimelineDataset(): Promise<TimelineDataset> {
     const lon = view.getFloat32(off + 8, true);
     const mode = view.getUint8(off + 12);
     const segStart = view.getUint8(off + 13);
+    const placeIdx = view.getUint16(off + 14, true);
 
     timestamps[i] = baseTs + tsOff;
     lats[i] = lat;
     lons[i] = lon;
     modes[i] = mode;
     segStarts[i] = segStart;
+    placeIndices[i] = placeIdx;
 
     if (i > 0 && segStart === 0) {
       totalKm += haversineKm(lats[i - 1], lons[i - 1], lat, lon);
@@ -126,6 +139,7 @@ export async function loadTimelineDataset(): Promise<TimelineDataset> {
     lons,
     modes,
     segStarts,
+    placeIndices,
     cumulativeKm,
   };
 }

@@ -21,5 +21,6 @@ app/dist/
 # Python & OS junk
 __pycache__/
 *.py[cod]
+scripts/.cache/
 .DS_Store
 Thumbs.db

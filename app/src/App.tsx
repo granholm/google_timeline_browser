@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { MapPin, Plane } from 'lucide-react';
 import {
   findIndexAtTime,
+  FlightRecord,
   loadTimelineDataset,
   MODE_LABELS,
   TimelineDataset,
@@ -181,6 +183,8 @@ export const App: React.FC = () => {
         dateStr: '—',
         timeStr: '—',
         modeLabel: '—',
+        locationLabel: '',
+        isFlying: false,
         groundKm: 0,
         flightsInRange: 0,
       };
@@ -202,21 +206,41 @@ export const App: React.FC = () => {
     const curIdx = Math.min(dataset.count - 1, Math.max(startIdx, displayIdx));
     const groundKm = Math.max(0, dataset.cumulativeKm[curIdx] - dataset.cumulativeKm[startIdx]);
 
-    let activeFlight = false;
+    let activeFlight: FlightRecord | null = null;
     let flightsInRange = 0;
     for (const fl of dataset.meta.flights) {
       if (fl.startTs >= settings.rangeStartTs && fl.startTs <= displayTs) {
         flightsInRange++;
       }
       if (displayTs >= fl.startTs && displayTs <= fl.endTs) {
-        activeFlight = true;
+        activeFlight = fl;
       }
     }
 
     const modeCode = dataset.modes[curIdx] ?? 0;
     const modeLabel = activeFlight ? 'Flying' : MODE_LABELS[modeCode] ?? 'GPS';
 
-    return { dateStr, timeStr, modeLabel, groundKm, flightsInRange };
+    let locationLabel = '';
+    if (activeFlight) {
+      if (activeFlight.startPlace && activeFlight.endPlace) {
+        locationLabel = `${activeFlight.startPlace} → ${activeFlight.endPlace}`;
+      } else {
+        locationLabel = `${Math.round(activeFlight.distanceKm).toLocaleString()} km flight`;
+      }
+    } else {
+      const pIdx = dataset.placeIndices[curIdx] ?? 0;
+      locationLabel = dataset.meta.places?.[pIdx] || '';
+    }
+
+    return {
+      dateStr,
+      timeStr,
+      modeLabel,
+      locationLabel,
+      isFlying: activeFlight !== null,
+      groundKm,
+      flightsInRange,
+    };
   }, [dataset, displayTs, displayIdx, settings.rangeStartTs]);
 
   if (error) {
@@ -262,6 +286,16 @@ export const App: React.FC = () => {
         </div>
         <div className="hud-datetime">{telemetry.dateStr}</div>
         <div className="hud-time-sub">{telemetry.timeStr}</div>
+        {telemetry.locationLabel && (
+          <div className="hud-location">
+            {telemetry.isFlying ? (
+              <Plane size={12} color="#fb923c" />
+            ) : (
+              <MapPin size={12} color="#38bdf8" />
+            )}
+            <span>{telemetry.locationLabel}</span>
+          </div>
+        )}
         <div className="hud-metrics">
           <div className="metric-item">
             <span className="metric-label">Ground Distance</span>
